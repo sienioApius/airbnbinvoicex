@@ -5,7 +5,6 @@ from flask import Flask, render_template, request, send_file, session, redirect,
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
-from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 
@@ -304,122 +303,58 @@ def _dump_page_diagnostics(driver, booking_number, reason):
         logging.warning(f"Diagnostics dump failed for {booking_number}: {e}")
 
 
-def find_reservation_row(driver, booking_number):
-    """Navigate directly to the filtered reservations list and return the row element or None."""
-    try:
-        # Capture existing rows before navigation so we can detect page refresh
-        old_rows = driver.find_elements(By.XPATH,
-            "//tr[.//button[@aria-label='Więcej opcji' or @aria-label='More options']]"
-        )
-
-        url = f"https://www.airbnb.com/hosting/reservations/all?confirmationCode={booking_number}"
-        driver.get(url)
-
-        # Wait for old rows to go stale (proves the DOM refreshed)
-        if old_rows:
-            try:
-                WebDriverWait(driver, 10).until(EC.staleness_of(old_rows[0]))
-            except Exception:
-                pass  # old element already gone or page navigated
-
-        WebDriverWait(driver, 15).until(
-            lambda d: d.execute_script('return document.readyState') == 'complete'
-        )
-
-        # Wait for a row that actually contains our booking number
-        xpath = (
-            f"//tr[contains(., '{booking_number}') and "
-            f".//button[@aria-label='Więcej opcji' or @aria-label='More options']]"
-        )
-        try:
-            WebDriverWait(driver, 10).until(
-                EC.presence_of_element_located((By.XPATH, xpath))
-            )
-        except Exception as wait_err:
-            _dump_page_diagnostics(driver, booking_number, f"timeout waiting for row: {wait_err.__class__.__name__}")
-            return None
-
-        rows = driver.find_elements(By.XPATH, xpath)
-        if rows:
-            logging.info(f"Found reservation {booking_number}")
-            return rows[0]
-        _dump_page_diagnostics(driver, booking_number, "xpath returned 0 rows")
-        return None
-    except Exception as e:
-        logging.warning(f"Error finding reservation {booking_number}: {e}")
-        try:
-            _dump_page_diagnostics(driver, booking_number, f"unexpected exception: {e.__class__.__name__}")
-        except Exception:
-            pass
-        return None
-
-
-def open_more_options_menu(driver, row):
-    """Click the 'More options' button via JS (bypasses overlays). Returns True if menu opened."""
-    try:
-        more_btn = row.find_element(
-            By.XPATH, ".//button[@aria-label='Więcej opcji' or @aria-label='More options']"
-        )
-        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", more_btn)
-        # JS click bypasses element-not-interactable and click-intercepted errors
-        driver.execute_script("arguments[0].click();", more_btn)
-        # Wait for the popup menu to appear (any menu link is fine)
-        WebDriverWait(driver, 5).until(
-            EC.presence_of_element_located((By.XPATH,
-                "//a[contains(@href, '/invoice/')] | "
-                "//a[contains(@href, 'message')] | "
-                "//a[contains(@href, 'reservation')]"
-            ))
-        )
-        return True
-    except Exception as e:
-        logging.warning(f"Could not open more options menu: {e}")
-        return False
-
-
-def close_popup(driver):
-    """Close any open popup by pressing Escape."""
-    try:
-        ActionChains(driver).send_keys('\ue00c').perform()  # Escape key
-        time.sleep(0.1)
-    except Exception:
-        pass
-
-
 def download_invoice(driver, booking_number, download_dir):
     downloaded_file_paths = []
     logging.info(f"Starting download for booking number {booking_number}")
 
     try:
-        # Step 1: Find the reservation row (with pagination)
-        row = find_reservation_row(driver, booking_number)
-        if not row:
-            logging.warning(f"Reservation {booking_number} not found in the list")
+        # Go straight to the reservation's own details page. Navigating by
+        # confirmation code means we can never pick up another reservation's
+        # invoice (the bug 4549b2d guarded against), and the invoice link is
+        # present in the DOM without opening the "More options" popup.
+        # NOTE: do NOT append &print=true \u2014 it triggers window.print(), which
+        # can freeze the renderer; the invoice link is present without it.
+        url = f"https://www.airbnb.com/hosting/reservations/details/{booking_number}?legacy_hrd=true"
+        driver.get(url)
+        WebDriverWait(driver, 15).until(
+            lambda d: d.execute_script('return document.readyState') == 'complete'
+        )
+
+        # Confirm the details page actually rendered for THIS reservation
+        # (the page is client-side rendered, so readyState alone isn't enough).
+        # If it never loads, treat it as a transient failure so the caller
+        # retries \u2014 distinct from a loaded page that simply has no invoice.
+        try:
+            WebDriverWait(driver, 15).until(
+                lambda d: booking_number in d.find_element(By.TAG_NAME, "body").text
+            )
+        except Exception:
+            _dump_page_diagnostics(driver, booking_number, "details page did not render")
+            logging.warning(f"Reservation {booking_number} details page did not render \u2014 will retry")
             return False, downloaded_file_paths
 
-        # Step 2: Click "More options" (three dots) on that row
-        if not open_more_options_menu(driver, row):
-            return False, downloaded_file_paths
-
-        # Step 3: Extract invoice links from the popup
-        invoice_links = driver.find_elements(By.XPATH, "//a[contains(@href, '/invoice/')]")
-        if not invoice_links:
+        # Page is loaded. Invoice links render with the page, so a short wait
+        # is enough; if none appear, this reservation genuinely has no invoice.
+        invoice_xpath = "//a[contains(@href, '/invoice/') or contains(@href, '/vat_invoices/')]"
+        try:
+            WebDriverWait(driver, 8).until(
+                EC.presence_of_element_located((By.XPATH, invoice_xpath))
+            )
+        except Exception:
+            _dump_page_diagnostics(driver, booking_number, "no invoice link on loaded details page")
             logging.warning(f"No invoice links found for booking number {booking_number}")
-            close_popup(driver)
             return True, downloaded_file_paths
 
-        # Collect hrefs before closing popup (elements go stale after navigation)
+        # Collect hrefs (dedup, preserve order) before navigating away \u2014
+        # elements go stale once we start opening the invoice tabs.
         invoice_hrefs = []
-        for link in invoice_links:
+        for link in driver.find_elements(By.XPATH, invoice_xpath):
             href = link.get_attribute('href')
-            if href:
+            if href and href not in invoice_hrefs:
                 invoice_hrefs.append(href)
         logging.info(f"Found {len(invoice_hrefs)} invoice link(s) for {booking_number}")
 
-        # Close the popup before navigating
-        close_popup(driver)
-
-        # Step 4: Open each invoice link and print to PDF
+        # Open each invoice link and print to PDF
         for link_index, href in enumerate(invoice_hrefs):
             try:
                 # Open invoice in new tab
