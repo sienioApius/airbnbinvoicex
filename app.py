@@ -7,6 +7,7 @@ from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import WebDriverException
 
 
 
@@ -203,11 +204,26 @@ def cleanup_files(file_paths, download_dir):
 
 
 
+def safe_get(driver, url, retries=3, delay=3):
+    """Navigate to url, retrying on transient network errors (e.g. brief Wi-Fi drops)."""
+    last_exception = None
+    for attempt in range(1, retries + 1):
+        try:
+            driver.get(url)
+            return
+        except WebDriverException as e:
+            last_exception = e
+            if attempt < retries:
+                logging.warning(f"Navigation to {url} failed (attempt {attempt}/{retries}): {e}. Retrying in {delay}s...")
+                time.sleep(delay)
+    raise last_exception
+
+
 def login_to_airbnb(driver):
     try:
         logging.info("Logging into Airbnb...")
 
-        driver.get("https://www.airbnb.com/login")
+        safe_get(driver, "https://www.airbnb.com/login")
 
         # Wait until we're no longer on the login page (up to 5 minutes).
         WebDriverWait(driver, 300).until(lambda d: 'login' not in d.current_url)
@@ -235,7 +251,7 @@ def load_session_cookies(driver, cookie_file_path):
         with open(cookie_file_path, 'r') as f:
             cookies = json.load(f)
         # Must be on the domain before adding cookies
-        driver.get("https://www.airbnb.com/")
+        safe_get(driver, "https://www.airbnb.com/")
         for cookie in cookies:
             sanitized = {
                 'name': cookie.get('name'),
@@ -251,7 +267,7 @@ def load_session_cookies(driver, cookie_file_path):
             except Exception as e:
                 logging.info(f"Skipping cookie add error for {sanitized.get('name')}: {e}")
         # Verify by navigating to an authenticated page
-        driver.get("https://www.airbnb.com/hosting/reservations/all")
+        safe_get(driver, "https://www.airbnb.com/hosting/reservations/all")
         if 'login' in driver.current_url:
             return False
         return True
@@ -516,7 +532,7 @@ def scrape_airbnb_invoices(booking_numbers, manual_mfa=False, client_id=None):
             # Transfer cookies to new headless browser
             cookies = driver_visible.get_cookies()
             driver_headless = initialize_driver(download_dir, headless=True)
-            driver_headless.get("https://www.airbnb.com/")
+            safe_get(driver_headless, "https://www.airbnb.com/")
             for cookie in cookies:
                 sanitized = {
                     'name': cookie.get('name'),
