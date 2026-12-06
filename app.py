@@ -136,7 +136,10 @@ def initialize_driver(download_dir, headless=True):
     chrome_options.add_argument("--disable-gpu")
     chrome_options.add_argument("--disable-extensions")
     chrome_options.add_argument("--disable-plugins")
-    chrome_options.add_argument("--disable-images")  # Block images for faster loading
+    if headless:
+        # Block images for faster loading. Never in the visible (login/MFA) browser:
+        # the security-check puzzle is made of images and renders blank without them.
+        chrome_options.add_argument("--disable-images")
     chrome_options.add_argument("--disable-web-security")
     chrome_options.add_argument("--disable-features=VizDisplayCompositor")
     chrome_options.add_argument("--window-size=1920,1080")
@@ -147,17 +150,16 @@ def initialize_driver(download_dir, headless=True):
     prefs = {
         "download.default_directory": download_dir,
         "profile.default_content_setting_values": {
-            "images": 2,  # Block images
             "plugins": 2,  # Block plugins
             "popups": 2,  # Block popups
             "geolocation": 2,  # Block geolocation
             "notifications": 2,  # Block notifications
             "media_stream": 2,  # Block media stream
         },
-        "profile.managed_default_content_settings": {
-            "images": 2
-        }
     }
+    if headless:
+        prefs["profile.default_content_setting_values"]["images"] = 2
+        prefs["profile.managed_default_content_settings"] = {"images": 2}
     chrome_options.add_experimental_option("prefs", prefs)
 
     # Use chromium if chrome is not available (for arm64 builds)
@@ -319,6 +321,10 @@ def _dump_page_diagnostics(driver, booking_number, reason):
         logging.warning(f"Diagnostics dump failed for {booking_number}: {e}")
 
 
+class SessionExpiredError(Exception):
+    """Airbnb redirected to the login page mid-run — the session is no longer valid."""
+
+
 def download_invoice(driver, booking_number, download_dir):
     downloaded_file_paths = []
     logging.info(f"Starting download for booking number {booking_number}")
@@ -346,6 +352,8 @@ def download_invoice(driver, booking_number, download_dir):
             )
         except Exception:
             _dump_page_diagnostics(driver, booking_number, "details page did not render")
+            if 'login' in driver.current_url:
+                raise SessionExpiredError(driver.current_url)
             logging.warning(f"Reservation {booking_number} details page did not render \u2014 will retry")
             return False, downloaded_file_paths
 
@@ -430,6 +438,8 @@ def download_invoice(driver, booking_number, download_dir):
         logging.info(f"Successfully downloaded {len(downloaded_file_paths)} invoice(s) for booking {booking_number}")
         return True, downloaded_file_paths
 
+    except SessionExpiredError:
+        raise
     except Exception as e:
         timestamp = int(time.time())
         screenshot_path = None
@@ -475,6 +485,64 @@ def zip_invoices(invoice_paths, download_dir):
 
 
 
+def _reauthenticate(driver_headless, download_dir, cookie_file_path, client_id):
+    """Close the headless driver, run manual login/MFA in a visible browser,
+    save the cookies and return a fresh, authenticated headless driver."""
+    if driver_headless is not None:
+        try:
+            with CLEANUP_LOCK:
+                if driver_headless in ACTIVE_DRIVERS:
+                    ACTIVE_DRIVERS.remove(driver_headless)
+            driver_headless.quit()
+        except Exception as e:
+            logging.warning(f"Error closing headless driver during MFA: {e}")
+
+    if client_id:
+        with PROGRESS_LOCK:
+            if client_id in PROGRESS:
+                PROGRESS[client_id]['status'] = 'mfa_needed'
+                PROGRESS[client_id]['stage'] = 'mfa'
+                PROGRESS[client_id]['stage_progress'] = 15
+
+    driver_visible = initialize_driver(download_dir, headless=False)
+    try:
+        login_to_airbnb(driver_visible)
+        save_session_cookies(driver_visible, cookie_file_path)
+        cookies = driver_visible.get_cookies()
+    finally:
+        try:
+            with CLEANUP_LOCK:
+                if driver_visible in ACTIVE_DRIVERS:
+                    ACTIVE_DRIVERS.remove(driver_visible)
+            driver_visible.quit()
+        except Exception as e:
+            logging.warning(f"Error closing visible driver after MFA: {e}")
+
+    new_headless = initialize_driver(download_dir, headless=True)
+    safe_get(new_headless, "https://www.airbnb.com/")
+    for cookie in cookies:
+        sanitized = {
+            'name': cookie.get('name'),
+            'value': cookie.get('value'),
+            'domain': cookie.get('domain'),
+            'path': cookie.get('path', '/'),
+            'secure': cookie.get('secure', False),
+        }
+        if 'expiry' in cookie:
+            sanitized['expiry'] = cookie['expiry']
+        try:
+            new_headless.add_cookie(sanitized)
+        except Exception as e:
+            logging.info(f"Cookie add failed for {sanitized.get('name')}: {e}")
+
+    if client_id:
+        with PROGRESS_LOCK:
+            if client_id in PROGRESS:
+                PROGRESS[client_id]['status'] = 'downloading'
+                PROGRESS[client_id]['stage'] = 'downloading'
+    return new_headless
+
+
 def scrape_airbnb_invoices(booking_numbers, manual_mfa=False, client_id=None):
     download_dir = os.path.join(get_user_data_dir(), 'invoice_downloads')
     os.makedirs(download_dir, exist_ok=True)
@@ -507,56 +575,7 @@ def scrape_airbnb_invoices(booking_numbers, manual_mfa=False, client_id=None):
         session_loaded = load_session_cookies(driver_headless, cookie_file_path)
         
         if not session_loaded:
-            # Need MFA - close headless and open visible browser
-            try:
-                with CLEANUP_LOCK:
-                    if driver_headless in ACTIVE_DRIVERS:
-                        ACTIVE_DRIVERS.remove(driver_headless)
-                driver_headless.quit()
-            except Exception as e:
-                logging.warning(f"Error closing headless driver during MFA: {e}")
-            driver_headless = None
-            
-            # Update progress to show MFA needed
-            if client_id:
-                with PROGRESS_LOCK:
-                    if client_id in PROGRESS:
-                        PROGRESS[client_id]['status'] = 'mfa_needed'
-                        PROGRESS[client_id]['stage'] = 'mfa'
-                        PROGRESS[client_id]['stage_progress'] = 15
-            
-            driver_visible = initialize_driver(download_dir, headless=False)
-            login_to_airbnb(driver_visible)
-            save_session_cookies(driver_visible, cookie_file_path)
-            
-            # Transfer cookies to new headless browser
-            cookies = driver_visible.get_cookies()
-            driver_headless = initialize_driver(download_dir, headless=True)
-            safe_get(driver_headless, "https://www.airbnb.com/")
-            for cookie in cookies:
-                sanitized = {
-                    'name': cookie.get('name'),
-                    'value': cookie.get('value'),
-                    'domain': cookie.get('domain'),
-                    'path': cookie.get('path', '/'),
-                    'secure': cookie.get('secure', False),
-                }
-                if 'expiry' in cookie:
-                    sanitized['expiry'] = cookie['expiry']
-                try:
-                    driver_headless.add_cookie(sanitized)
-                except Exception as e:
-                    logging.info(f"Cookie add failed for {sanitized.get('name')}: {e}")
-            
-            # Close visible browser now that headless session is authenticated
-            try:
-                with CLEANUP_LOCK:
-                    if driver_visible in ACTIVE_DRIVERS:
-                        ACTIVE_DRIVERS.remove(driver_visible)
-                driver_visible.quit()
-            except Exception as e:
-                logging.warning(f"Error closing visible driver after MFA: {e}")
-            driver_visible = None
+            driver_headless = _reauthenticate(driver_headless, download_dir, cookie_file_path, client_id)
 
         # Update progress to show we're ready to download
         if client_id:
@@ -576,13 +595,24 @@ def scrape_airbnb_invoices(booking_numbers, manual_mfa=False, client_id=None):
             
             logging.info(f"Downloading invoices for booking {booking_number} ({index} of {total_bookings})")
 
-            success, file_paths = download_invoice(driver_headless, booking_number, download_dir)
-
+            reauthed = False
             retry_count = 0
-            while not success and retry_count < 5:
-                logging.info(f"Retrying download for booking {booking_number} (Attempt {retry_count + 1})")
-                success, file_paths = download_invoice(driver_headless, booking_number, download_dir)
+            while True:
+                try:
+                    success, file_paths = download_invoice(driver_headless, booking_number, download_dir)
+                except SessionExpiredError as e:
+                    if reauthed:
+                        logging.error(f"Session still invalid after re-login ({e}) \u2014 giving up on {booking_number}")
+                        success, file_paths = False, []
+                        break
+                    logging.warning(f"Session expired mid-run ({e}) \u2014 re-authenticating")
+                    driver_headless = _reauthenticate(driver_headless, download_dir, cookie_file_path, client_id)
+                    reauthed = True
+                    continue
+                if success or retry_count >= 5:
+                    break
                 retry_count += 1
+                logging.info(f"Retrying download for booking {booking_number} (Attempt {retry_count})")
 
             if not success:
                 logging.info(f"Failed to download invoices for booking {booking_number} after 5 attempts")
