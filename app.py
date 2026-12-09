@@ -379,6 +379,7 @@ def download_invoice(driver, booking_number, download_dir):
         logging.info(f"Found {len(invoice_hrefs)} invoice link(s) for {booking_number}")
 
         # Open each invoice link and print to PDF
+        failed_links = 0
         for link_index, href in enumerate(invoice_hrefs):
             try:
                 # Open invoice in new tab
@@ -391,10 +392,17 @@ def download_invoice(driver, booking_number, download_dir):
                     lambda d: d.execute_script('return document.readyState') == 'complete'
                 )
 
-                # Wait for content to be rendered
-                WebDriverWait(driver, 10).until(
-                    lambda d: len(d.find_element(By.TAG_NAME, "body").text) > 100 if d.find_elements(By.TAG_NAME, "body") else False
-                )
+                # Wait for the invoice body itself, not just the page shell:
+                # the Airbnb header alone is enough text to fool a length
+                # check and printed blank PDFs. Every invoice names its
+                # booking code in the description line.
+                try:
+                    WebDriverWait(driver, 25).until(
+                        lambda d: booking_number in d.find_element(By.TAG_NAME, "body").text
+                    )
+                except Exception:
+                    _dump_page_diagnostics(driver, booking_number, f"invoice {link_index + 1} content did not render")
+                    raise
 
                 # Print to PDF
                 print_options = {
@@ -426,6 +434,7 @@ def download_invoice(driver, booking_number, download_dir):
 
             except Exception as link_error:
                 logging.error(f"Error processing invoice link {link_index + 1}: {link_error}")
+                failed_links += 1
                 try:
                     while len(driver.window_handles) > 1:
                         driver.switch_to.window(driver.window_handles[-1])
@@ -434,6 +443,12 @@ def download_invoice(driver, booking_number, download_dir):
                 except Exception:
                     pass
                 continue
+
+        # A partial result would silently drop invoices; fail the booking so
+        # the caller retries it (retries overwrite the same file names).
+        if failed_links:
+            logging.warning(f"{failed_links} of {len(invoice_hrefs)} invoice(s) failed for {booking_number} — will retry")
+            return False, downloaded_file_paths
 
         logging.info(f"Successfully downloaded {len(downloaded_file_paths)} invoice(s) for booking {booking_number}")
         return True, downloaded_file_paths
